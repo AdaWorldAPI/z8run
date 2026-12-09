@@ -411,8 +411,9 @@ mod tests {
         );
         // a starred step counts as unrestricted for this rule
         assert_eq!(
-            next("0 0 */2 * FRI", utc(2026, 12, 9, 1, 0), tz),
-            Some(utc(2026, 12, 11, 0, 0))
+            // from Saturday the 12th: the odd 13th would match if the step counted
+            next("0 0 */2 * FRI", utc(2026, 12, 12, 1, 0), tz),
+            Some(utc(2026, 12, 18, 0, 0))
         );
     }
 
