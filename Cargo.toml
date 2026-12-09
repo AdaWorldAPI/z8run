@@ -87,6 +87,7 @@ uuid = { version = "1.23", features = ["v4", "v5", "v7", "serde"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 
 # Logging / Tracing
 tracing = "0.1"
