@@ -9,9 +9,11 @@
 //! and weekdays also take their three-letter English names (`JAN`, `MON`),
 //! in any case. Weekday `0` and `7` are both Sunday.
 //!
-//! Day matching follows classic (Vixie) cron: when both day-of-month and
-//! day-of-week are restricted (neither starts with `*`), a day matches if
-//! **either** matches; otherwise only the restricted one counts.
+//! Day matching follows classic (Vixie) cron: when neither day-of-month nor
+//! day-of-week starts with `*`, a day matches if **either** matches;
+//! otherwise **both** must match. A bare `*` matches every day, so the other
+//! field decides; a starred step such as `*/2` still constrains
+//! (`0 0 */2 * FRI` is Fridays with an odd date).
 //!
 //! Times are computed on the wall clock of a time zone. A local time that does
 //! not exist (the hour skipped when daylight saving time starts) is skipped; a
@@ -174,7 +176,11 @@ fn field(spec: &Spec, text: &str) -> Result<u64, CronError> {
         let mut v = lo;
         while v <= hi {
             bits |= 1 << v;
-            v += step;
+            // A step past the field's end stops here instead of wrapping.
+            match v.checked_add(step) {
+                Some(next) => v = next,
+                None => break,
+            }
         }
     }
     Ok(bits)
@@ -221,11 +227,13 @@ impl CronSchedule {
     fn day_matches(&self, d: NaiveDate) -> bool {
         let dom = self.days & (1 << d.day()) != 0;
         let dow = self.weekdays & (1 << d.weekday().num_days_from_sunday()) != 0;
-        match (self.days_star, self.weekdays_star) {
-            (true, true) => true,
-            (true, false) => dow,
-            (false, true) => dom,
-            (false, false) => dom || dow,
+        // Vixie cron: if either field starts with `*` both must match (a bare
+        // `*` matches everything, so the other field decides; `*/2` still
+        // constrains); only two restricted fields are combined with OR.
+        if self.days_star || self.weekdays_star {
+            dom && dow
+        } else {
+            dom || dow
         }
     }
 
@@ -319,6 +327,26 @@ mod tests {
     }
 
     #[test]
+    fn a_starred_step_in_a_day_field_still_constrains() {
+        // Wed 2026-12-09: every other day of the month is 1, 3, ... so the 11th.
+        assert_eq!(
+            next("0 0 */2 * *", utc(2026, 12, 9, 0, 0), Tz::UTC),
+            Some(utc(2026, 12, 11, 0, 0))
+        );
+        // Thu 2026-12-10: every other weekday from Sunday is Sun, Tue, Thu, Sat.
+        assert_eq!(
+            next("0 0 * * */2", utc(2026, 12, 10, 0, 0), Tz::UTC),
+            Some(utc(2026, 12, 12, 0, 0))
+        );
+    }
+
+    #[test]
+    fn an_oversized_step_does_not_wrap() {
+        let c: CronSchedule = "1/4294967295 * * * *".parse().unwrap();
+        assert_eq!(c.minutes, 1 << 1);
+    }
+
+    #[test]
     fn fields_parse_to_the_values_they_name() {
         let s: CronSchedule = "*/15 6-8 1,15 JAN-mar 1-5".parse().unwrap();
         assert_eq!(s.minutes, (1 << 0) | (1 << 15) | (1 << 30) | (1 << 45));
@@ -409,11 +437,12 @@ mod tests {
             next("0 0 * * FRI", utc(2026, 12, 9, 1, 0), tz),
             Some(utc(2026, 12, 11, 0, 0))
         );
-        // a starred step counts as unrestricted for this rule
+        // a starred step makes the fields combine with AND, and the step still
+        // counts: odd-dated Fridays. From Saturday the 12th, OR would give the
+        // 13th, ignoring the step the 18th; Vixie cron gives the 25th.
         assert_eq!(
-            // from Saturday the 12th: the odd 13th would match if the step counted
             next("0 0 */2 * FRI", utc(2026, 12, 12, 1, 0), tz),
-            Some(utc(2026, 12, 18, 0, 0))
+            Some(utc(2026, 12, 25, 0, 0))
         );
     }
 
