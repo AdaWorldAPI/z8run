@@ -107,24 +107,37 @@ impl NodeExecutor for TextSplitterNode {
 }
 
 /// Split text by fixed character count with overlap.
-/// Returns (text, start_pos, end_pos) tuples.
+/// Returns (text, start_pos, end_pos) tuples; positions are byte offsets.
 fn split_by_fixed(text: &str, chunk_size: usize, overlap: usize) -> Vec<(String, usize, usize)> {
+    split_by_chars(text, chunk_size, overlap)
+}
+
+/// Cut `text` into windows of `size` characters, each starting `overlap`
+/// characters before the previous one ended. Windows always end on a
+/// character boundary, so no text is lost to a multi-byte character that
+/// straddles a cut. Positions are byte offsets into `text`.
+fn split_by_chars(text: &str, size: usize, overlap: usize) -> Vec<(String, usize, usize)> {
+    // Byte offset of every character start, plus the end of the text.
+    let bounds: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let chars = bounds.len() - 1;
+    let size = size.max(1);
+    let step = size.saturating_sub(overlap).max(1);
+
     let mut chunks = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-
-    while start < bytes.len() {
-        let end = std::cmp::min(start + chunk_size, bytes.len());
-        if let Ok(chunk_text) = std::str::from_utf8(&bytes[start..end]) {
-            chunks.push((chunk_text.to_string(), start, end));
-        }
-
-        if end >= bytes.len() {
+    let mut first = 0;
+    while first < chars {
+        let last = std::cmp::min(first + size, chars);
+        let (start, end) = (bounds[first], bounds[last]);
+        chunks.push((text[start..end].to_string(), start, end));
+        if last == chars {
             break;
         }
-        start = end.saturating_sub(overlap);
+        first += step;
     }
-
     chunks
 }
 
@@ -209,24 +222,12 @@ fn split_by_paragraphs(
 
 /// Split by approximate token count (rough estimate: chars/4 per token).
 fn split_by_tokens(text: &str, token_limit: usize, overlap: usize) -> Vec<(String, usize, usize)> {
-    let char_limit = token_limit * 4; // Rough estimate: 4 chars per token
-    let mut chunks = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-
-    while start < bytes.len() {
-        let end = std::cmp::min(start + char_limit, bytes.len());
-        if let Ok(chunk_text) = std::str::from_utf8(&bytes[start..end]) {
-            chunks.push((chunk_text.to_string(), start, end));
-        }
-
-        if end >= bytes.len() {
-            break;
-        }
-        start = end.saturating_sub(overlap * 4);
-    }
-
-    chunks
+    // Rough estimate: 4 chars per token.
+    split_by_chars(
+        text,
+        token_limit.saturating_mul(4),
+        overlap.saturating_mul(4),
+    )
 }
 
 node_factory!(TextSplitterNodeFactory, TextSplitterNode, "text-splitter", {
@@ -236,3 +237,48 @@ node_factory!(TextSplitterNodeFactory, TextSplitterNode, "text-splitter", {
     overlap: 50,
     separator: None
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every chunk, with the overlap removed, rebuilds the input exactly.
+    fn rejoin(chunks: &[(String, usize, usize)]) -> String {
+        let mut out = String::new();
+        let mut covered = 0;
+        for (t, start, end) in chunks {
+            out.push_str(&t[covered.max(*start) - start..]);
+            covered = *end;
+        }
+        out
+    }
+
+    #[test]
+    fn fixed_keeps_every_character_of_multibyte_text() {
+        // German umlauts and an emoji: 2- and 4-byte characters that the old
+        // byte slicing cut through, silently dropping those chunks.
+        let text = "Grüße aus Köln 🚀 und Übermorgen schöne Größe ä ö ü ß 🙂 Ende";
+        let chunks = split_by_fixed(text, 7, 2);
+        assert_eq!(rejoin(&chunks), text);
+        for (t, start, end) in &chunks {
+            assert_eq!(&text[*start..*end], t);
+            assert!(t.chars().count() <= 7);
+        }
+    }
+
+    #[test]
+    fn tokens_keeps_every_character_of_multibyte_text() {
+        let text = "日本語のテキストを分割します。".repeat(5);
+        let chunks = split_by_tokens(&text, 3, 1);
+        assert_eq!(rejoin(&chunks), text);
+        assert!(chunks.len() > 2);
+    }
+
+    #[test]
+    fn ascii_chunks_are_unchanged() {
+        let chunks = split_by_fixed("abcdefghij", 4, 1);
+        let texts: Vec<&str> = chunks.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(texts, ["abcd", "defg", "ghij"]);
+        assert_eq!((chunks[1].1, chunks[1].2), (3, 7));
+    }
+}
