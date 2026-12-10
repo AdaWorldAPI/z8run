@@ -4,6 +4,7 @@
 //! Generates an initial message at each scheduled time.
 
 use crate::configure_fields;
+use crate::cron::CronSchedule;
 use crate::engine::NodeExecutor;
 use crate::message::FlowMessage;
 use crate::node_factory;
@@ -53,14 +54,12 @@ impl NodeExecutor for CronTriggerNode {
 
     async fn validate(&self) -> Z8Result<()> {
         require_non_empty(&self.cron_expression, "Cron expression is required")?;
-        // Basic validation: cron should have 5 or 6 fields
-        let fields: Vec<&str> = self.cron_expression.split_whitespace().collect();
-        if fields.len() < 5 || fields.len() > 6 {
-            return Err(crate::Z8Error::Internal(
-                "Invalid cron expression: expected 5-6 fields (min hour dom month dow [year])"
-                    .into(),
-            ));
-        }
+        // The same parser the scheduler computes fire times with, so a trigger
+        // that validates is one that can be scheduled.
+        self.cron_expression
+            .parse::<CronSchedule>()
+            .map_err(|e| crate::Z8Error::Internal(format!("Invalid cron expression: {e}")))?;
+        crate::cron::timezone(&self.timezone).map_err(crate::Z8Error::Internal)?;
         Ok(())
     }
 
@@ -75,3 +74,28 @@ node_factory!(CronTriggerNodeFactory, CronTriggerNode, "cron-trigger", {
     payload: json!({}),
     name: "Cron Trigger".to_string()
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn validated(cron: &str, tz: &str) -> Z8Result<()> {
+        let mut n = CronTriggerNode {
+            cron_expression: String::new(),
+            timezone: String::new(),
+            payload: json!({}),
+            name: "t".into(),
+        };
+        n.configure(json!({"cron": cron, "timezone": tz})).await?;
+        n.validate().await
+    }
+
+    #[tokio::test]
+    async fn validation_uses_the_scheduling_parser() {
+        assert!(validated("0 9 * * 1-5", "Europe/Berlin").await.is_ok());
+        // field count was the only check before: these passed and could never be scheduled
+        assert!(validated("99 * * * *", "UTC").await.is_err());
+        assert!(validated("0 0 * * * 2027", "UTC").await.is_err());
+        assert!(validated("0 9 * * 1-5", "Mars/Olympus").await.is_err());
+    }
+}
