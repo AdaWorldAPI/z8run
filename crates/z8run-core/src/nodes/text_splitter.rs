@@ -147,38 +147,7 @@ fn split_by_sentences(
     chunk_size: usize,
     overlap: usize,
 ) -> Vec<(String, usize, usize)> {
-    let sentences: Vec<&str> = text
-        .split(['.', '!', '?'])
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let mut chunks = Vec::new();
-    let mut current_chunk = String::new();
-    let mut start_pos = 0;
-    let mut last_end: usize = 0;
-
-    for sentence in sentences {
-        if current_chunk.len() + sentence.len() + 1 > chunk_size && !current_chunk.is_empty() {
-            chunks.push((current_chunk.clone(), start_pos, last_end));
-            // Apply overlap
-            let overlap_chars = current_chunk.chars().take(overlap).collect::<String>();
-            current_chunk = overlap_chars;
-            start_pos = last_end.saturating_sub(overlap);
-        }
-
-        if !current_chunk.is_empty() {
-            current_chunk.push(' ');
-        }
-        current_chunk.push_str(sentence);
-        last_end = text.find(sentence).unwrap_or(last_end) + sentence.len();
-    }
-
-    if !current_chunk.is_empty() {
-        chunks.push((current_chunk, start_pos, last_end));
-    }
-
-    chunks
+    split_by_pieces(text, text.split(['.', '!', '?']), ' ', chunk_size, overlap)
 }
 
 /// Split text by paragraph boundaries (double newlines).
@@ -187,37 +156,74 @@ fn split_by_paragraphs(
     chunk_size: usize,
     overlap: usize,
 ) -> Vec<(String, usize, usize)> {
-    let paragraphs: Vec<&str> = text
-        .split("\n\n")
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .collect();
+    split_by_pieces(text, text.split("\n\n"), '\n', chunk_size, overlap)
+}
 
+/// Pack trimmed `pieces` of `text` (sentences, paragraphs) into chunks of at
+/// most `chunk_size` characters, joined by `joiner`. A piece longer than
+/// `chunk_size` becomes a chunk of its own. Each new chunk begins with the
+/// last `overlap` characters of the chunk before it.
+///
+/// `start`/`end` are byte offsets into `text`, taken from where each piece
+/// actually sits, so a repeated sentence is located at its own occurrence.
+/// When a chunk starts with overlap, `start` is `overlap` characters before
+/// the previous chunk's end.
+fn split_by_pieces<'a>(
+    text: &'a str,
+    pieces: impl Iterator<Item = &'a str>,
+    joiner: char,
+    chunk_size: usize,
+    overlap: usize,
+) -> Vec<(String, usize, usize)> {
     let mut chunks = Vec::new();
-    let mut current_chunk = String::new();
-    let mut start_pos = 0;
-    let mut last_end: usize = 0;
+    let mut current = String::new();
+    let mut current_chars = 0;
+    let mut start = 0;
+    let mut end = 0;
 
-    for paragraph in paragraphs {
-        if current_chunk.len() + paragraph.len() + 1 > chunk_size && !current_chunk.is_empty() {
-            chunks.push((current_chunk.clone(), start_pos, last_end));
-            let overlap_chars = current_chunk.chars().take(overlap).collect::<String>();
-            current_chunk = overlap_chars;
-            start_pos = last_end.saturating_sub(overlap);
+    for piece in pieces.map(str::trim).filter(|p| !p.is_empty()) {
+        let piece_start = offset_in(text, piece);
+        let piece_chars = piece.chars().count();
+        if !current.is_empty() && current_chars + 1 + piece_chars > chunk_size {
+            chunks.push((current.clone(), start, end));
+            // Carry the END of the finished chunk into the next one.
+            let skip = current_chars.saturating_sub(overlap);
+            current = current.chars().skip(skip).collect();
+            current_chars -= skip;
+            start = chars_before(text, end, current_chars);
         }
-
-        if !current_chunk.is_empty() {
-            current_chunk.push('\n');
+        if current.is_empty() {
+            start = piece_start;
+        } else {
+            current.push(joiner);
+            current_chars += 1;
         }
-        current_chunk.push_str(paragraph);
-        last_end = text.find(paragraph).unwrap_or(last_end) + paragraph.len();
+        current.push_str(piece);
+        current_chars += piece_chars;
+        end = piece_start + piece.len();
     }
 
-    if !current_chunk.is_empty() {
-        chunks.push((current_chunk, start_pos, last_end));
+    if !current.is_empty() {
+        chunks.push((current, start, end));
     }
-
     chunks
+}
+
+/// Byte offset of `part` inside `text`; `part` must be a slice of `text`.
+fn offset_in(text: &str, part: &str) -> usize {
+    part.as_ptr() as usize - text.as_ptr() as usize
+}
+
+/// Byte offset `n` characters before byte offset `end` in `text`.
+fn chars_before(text: &str, end: usize, n: usize) -> usize {
+    if n == 0 {
+        return end;
+    }
+    text[..end]
+        .char_indices()
+        .rev()
+        .nth(n - 1)
+        .map_or(0, |(i, _)| i)
 }
 
 /// Split by approximate token count (rough estimate: chars/4 per token).
@@ -272,6 +278,42 @@ mod tests {
         let chunks = split_by_tokens(&text, 3, 1);
         assert_eq!(rejoin(&chunks), text);
         assert!(chunks.len() > 2);
+    }
+
+    #[test]
+    fn sentence_overlap_carries_the_end_of_the_previous_chunk() {
+        let chunks = split_by_sentences("Alpha one. Beta two. Gamma three.", 12, 3);
+        let texts: Vec<&str> = chunks.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(texts, ["Alpha one", "one Beta two", "two Gamma three"]);
+    }
+
+    #[test]
+    fn paragraph_overlap_carries_the_end_of_the_previous_chunk() {
+        let chunks = split_by_paragraphs("first para\n\nsecond para\n\nthird", 12, 4);
+        let texts: Vec<&str> = chunks.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(texts, ["first para", "para\nsecond para", "para\nthird"]);
+    }
+
+    #[test]
+    fn a_repeated_sentence_is_located_where_it_occurs() {
+        let text = "Same here. Something else. Same here.";
+        let chunks = split_by_sentences(text, 10, 0);
+        let last = chunks.last().unwrap();
+        assert_eq!(last.0, "Same here");
+        assert_eq!((last.1, last.2), (27, 36));
+        for (t, start, end) in &chunks {
+            assert_eq!(&text[*start..*end], t);
+        }
+    }
+
+    #[test]
+    fn a_repeated_paragraph_is_located_where_it_occurs() {
+        let text = "Grüße\n\nmiddle part\n\nGrüße";
+        let chunks = split_by_paragraphs(text, 6, 0);
+        for (t, start, end) in &chunks {
+            assert_eq!(&text[*start..*end], t);
+        }
+        assert_eq!(chunks.last().unwrap().1, text.rfind("Grüße").unwrap());
     }
 
     #[test]
